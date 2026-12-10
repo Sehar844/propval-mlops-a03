@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean
 
+import boto3
 import joblib
 import numpy as np
 
@@ -95,10 +96,31 @@ async def lifespan(app: FastAPI):
     state["started_at"] = datetime.now(timezone.utc)
 
     try:
-        state["model"], state["metadata"] = load_champion()
+        mode = os.getenv("INFERENCE_MODE", "local").lower()
+
+        if mode == "local":
+            state["model"], state["metadata"] = load_champion()
+
+        elif mode == "sagemaker":
+            if not METADATA_PATH.is_file():
+                raise FileNotFoundError(
+                    f"Metadata file not found: {METADATA_PATH}"
+                )
+
+            with METADATA_PATH.open("r", encoding="utf-8") as file:
+                state["metadata"] = json.load(file)
+
+            if not os.getenv("SAGEMAKER_ENDPOINT_NAME"):
+                raise RuntimeError(
+                    "SAGEMAKER_ENDPOINT_NAME is required in SageMaker mode"
+                )
+
+        else:
+            raise ValueError(f"Unsupported INFERENCE_MODE: {mode}")
 
         logger.info(
-            "Champion loaded: version %s",
+            "Inference mode: %s; model version: %s",
+            mode,
             state["metadata"].get("model_version")
         )
 
@@ -127,6 +149,52 @@ def property_to_array(record):
         getattr(record, name)
         for name in FEATURE_NAMES
     ]
+
+
+# Run predictions locally or through SageMaker
+def run_inference(rows):
+
+    mode = os.getenv("INFERENCE_MODE", "local").lower()
+
+    if mode == "local":
+        if state["model"] is None:
+            raise RuntimeError("Local model is not loaded")
+
+        return [
+            float(value)
+            for value in state["model"].predict(rows)
+        ]
+
+    if mode == "sagemaker":
+        endpoint_name = os.getenv("SAGEMAKER_ENDPOINT_NAME")
+        if not endpoint_name:
+            raise RuntimeError("SAGEMAKER_ENDPOINT_NAME is required")
+
+        region = os.getenv(
+            "AWS_REGION",
+            os.getenv("AWS_DEFAULT_REGION", "ap-south-1")
+        )
+
+        client = boto3.client("sagemaker-runtime", region_name=region)
+
+        response = client.invoke_endpoint(
+            EndpointName=endpoint_name,
+            ContentType="application/json",
+            Accept="application/json",
+            Body=json.dumps(rows)
+        )
+
+        result = json.loads(response["Body"].read())
+
+        if isinstance(result, dict):
+            result = result.get("predictions")
+
+        if not isinstance(result, list) or len(result) != len(rows):
+            raise ValueError("Unexpected SageMaker prediction response")
+
+        return [float(value) for value in result]
+
+    raise ValueError(f"Unsupported INFERENCE_MODE: {mode}")
 
 
 # Write prediction audit log
@@ -176,7 +244,12 @@ def health():
 
     return {
         "status": "ok",
-        "model_loaded": state["model"] is not None,
+        "model_loaded": (
+            state["model"] is not None
+            if os.getenv("INFERENCE_MODE", "local").lower() == "local"
+            else bool(os.getenv("SAGEMAKER_ENDPOINT_NAME"))
+        ),
+        "inference_mode": os.getenv("INFERENCE_MODE", "local").lower(),
         "model_version": (
             state["metadata"].get("model_version")
             if state["metadata"] else None
@@ -191,10 +264,13 @@ def predict(
     background_tasks: BackgroundTasks
 ):
 
-    if state["model"] is None:
+    if (
+        os.getenv("INFERENCE_MODE", "local").lower() == "local"
+        and state["model"] is None
+    ):
         raise HTTPException(
             status_code=503,
-            detail="Model not loaded"
+            detail="Local model not loaded"
         )
 
     start = time.perf_counter()
@@ -202,9 +278,7 @@ def predict(
     try:
         values = property_to_array(record)
 
-        prediction = float(
-            state["model"].predict([values])[0]
-        )
+        prediction = run_inference([values])[0]
 
     except Exception as exc:
         logger.exception("Prediction failed")
@@ -247,10 +321,13 @@ def predict_batch(
     background_tasks: BackgroundTasks
 ):
 
-    if state["model"] is None:
+    if (
+        os.getenv("INFERENCE_MODE", "local").lower() == "local"
+        and state["model"] is None
+    ):
         raise HTTPException(
             status_code=503,
-            detail="Model not loaded"
+            detail="Local model not loaded"
         )
 
     start = time.perf_counter()
@@ -261,10 +338,7 @@ def predict_batch(
             for record in request.records
         ]
 
-        predictions = [
-            float(value)
-            for value in state["model"].predict(rows)
-        ]
+        predictions = run_inference(rows)
 
     except Exception as exc:
         logger.exception("Batch prediction failed")
@@ -435,7 +509,32 @@ def reload_model():
     )
 
     try:
-        new_model, new_metadata = load_champion()
+        mode = os.getenv("INFERENCE_MODE", "local").lower()
+
+        if mode == "local":
+            new_model, new_metadata = load_champion()
+            state["model"] = new_model
+            state["metadata"] = new_metadata
+
+        elif mode == "sagemaker":
+            if not os.getenv("SAGEMAKER_ENDPOINT_NAME"):
+                raise RuntimeError(
+                    "SAGEMAKER_ENDPOINT_NAME is required"
+                )
+
+            if not METADATA_PATH.is_file():
+                raise FileNotFoundError(
+                    f"Metadata file not found: {METADATA_PATH}"
+                )
+
+            with METADATA_PATH.open("r", encoding="utf-8") as file:
+                new_metadata = json.load(file)
+
+            state["metadata"] = new_metadata
+            new_model = None
+
+        else:
+            raise ValueError(f"Unsupported INFERENCE_MODE: {mode}")
 
     except Exception as exc:
         logger.exception("Champion reload failed")
@@ -445,11 +544,9 @@ def reload_model():
             detail=str(exc)
         )
 
-    state["model"] = new_model
-    state["metadata"] = new_metadata
-
     logger.info(
-        "Champion reloaded: version %s",
+        "Champion reloaded in %s mode: version %s",
+        mode,
         new_metadata.get("model_version")
     )
 
