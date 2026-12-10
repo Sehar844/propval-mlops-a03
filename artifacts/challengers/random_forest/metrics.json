@@ -1,0 +1,20 @@
+{
+  "model_version": "1.0.0",
+  "model_family": "RandomForest",
+  "feature_names": [
+    "MedInc",
+    "HouseAge",
+    "AveRooms",
+    "AveBedrms",
+    "Population",
+    "AveOccup",
+    "Latitude",
+    "Longitude"
+  ],
+  "eval_rows": 2064,
+  "rmse": 0.5127,
+  "mae": 0.3384,
+  "r2": 0.8067,
+  "random_state": 42,
+  "trained_at": "2026-12-08T03:52:43.957467+00:00"
+}

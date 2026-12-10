@@ -1,0 +1,10 @@
+{
+  "run_id": "manual__2026-12-10T17_19_09.786091_00_00",
+  "model_version": "1.0.1",
+  "prediction_count": 2064,
+  "mean_prediction": 2.0548813663724377,
+  "std_prediction": 1.045152060822729,
+  "min_prediction": 0.4498458400288103,
+  "max_prediction": 5.363541073050767,
+  "computed_at": "2026-12-10T17:19:23.401843+00:00"
+}
